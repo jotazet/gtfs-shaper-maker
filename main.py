@@ -1,169 +1,206 @@
 import argparse
+import sys
+import time
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
 import gtfs_kit as gk
 import pandas as pd
-import requests
-from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import time
 
-# 1. Set arguments
-parser = argparse.ArgumentParser(description='Process GTFS data.')
-parser.add_argument('file_name', type=str, help='Path to the GTFS zip file')
-args = parser.parse_args()
+import docker_manager
+from router import GraphHopperClient, fetch_trip_geometry
 
-start = time.time()
+# Mode names accepted on the CLI -> GTFS route_type
+MODE_ROUTE_TYPES = {"tram": 0, "rail": 2, "bus": 3}
 
-file_name = args.file_name
+# Rail/tram use OpenRailRouting, whose matcher can fill gaps itself.
+FILL_GAPS_ROUTE_TYPES = {0, 2}
 
-# 2. Load GTFS data
-feed = gk.read_feed(file_name, dist_units="km")
 
-# 3. Filter routes for trains (route_type == 2)
-train_routes = feed.routes[feed.routes['route_type'] == 2]
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Generate GTFS shapes.txt using GraphHopper-based routing engines in Docker."
+    )
+    parser.add_argument("file_name", nargs="?", help="Path to the GTFS zip file")
+    parser.add_argument("--osm", type=Path,
+                        help="Path to the OSM extract (.osm.pbf) covering the feed area")
+    parser.add_argument("--modes", default="tram,rail,bus",
+                        help="Comma-separated modes to shape: tram,rail,bus (default: all)")
+    parser.add_argument("--workers", type=int, default=12,
+                        help="Parallel requests to the routing engines (default: 12)")
+    parser.add_argument("--gps-accuracy", type=int, default=50,
+                        help="Map matching GPS accuracy in metres (default: 50)")
+    parser.add_argument("--force-reimport", action="store_true",
+                        help="Clear the graph caches and re-import the OSM file")
+    parser.add_argument("--teardown", action="store_true",
+                        help="Stop the Docker containers (standalone, or after the run)")
+    return parser.parse_args(argv)
 
-# 4. Get trips for these routes
-train_route_ids = train_routes['route_id'].tolist()
-train_trips = feed.trips[feed.trips['route_id'].isin(train_route_ids)]
 
-# 5. Get stop_times for these trips
-train_trip_ids = train_trips['trip_id'].tolist()
-train_stop_times = feed.stop_times[feed.stop_times['trip_id'].isin(train_trip_ids)]
+def parse_modes(modes_arg):
+    route_types = set()
+    for mode in modes_arg.split(","):
+        mode = mode.strip().lower()
+        if not mode:
+            continue
+        if mode not in MODE_ROUTE_TYPES:
+            sys.exit(f"Unknown mode '{mode}'. Available modes: {', '.join(MODE_ROUTE_TYPES)}")
+        route_types.add(MODE_ROUTE_TYPES[mode])
+    if not route_types:
+        sys.exit("No valid modes selected.")
+    return route_types
 
-# 6. Prepare cache of stop coordinates
-stop_coords = {
-    row['stop_id']: (row['stop_lat'], row['stop_lon'])
-    for _, row in feed.stops.iterrows()
-}
 
-# 7. Function to fetch route shape from OSRM
-def get_route(start_coords, end_coords):
-    route_url = f"http://localhost:5000/route/v1/train/{start_coords};{end_coords}?overview=full&geometries=geojson"
-    response = requests.get(route_url, timeout=5)
-    if response.status_code == 200:
-        data = response.json()
-        if data.get("code") == "Ok" and "routes" in data:
-            # Access the first route in the list
-            if data["routes"]:
-                return data["routes"][0]["geometry"]["coordinates"]
-            else:
-                print("No routes found in the response.")
-    return None
+def build_tasks(feed, route_types):
+    """Group trips by identical stop sequences.
 
-def fetch_shape(trip_id, stop_ids):
-    coords_list = []
+    Returns a list of (route_type, stop_ids, trip_ids) with one entry per
+    unique stop sequence, so each sequence is routed only once and the
+    resulting shape is shared by all trips that follow it.
+    """
+    routes = feed.routes[feed.routes["route_type"].isin(route_types)]
+    trips = feed.trips[feed.trips["route_id"].isin(routes["route_id"])]
+    trip_route_type = (
+        trips.merge(routes[["route_id", "route_type"]], on="route_id")
+        .set_index("trip_id")["route_type"]
+        .to_dict()
+    )
+    stop_times = feed.stop_times[feed.stop_times["trip_id"].isin(trips["trip_id"])]
 
+    sequences = defaultdict(list)
+    for trip_id, group in stop_times.groupby("trip_id"):
+        stop_ids = group.sort_values("stop_sequence")["stop_id"].tolist()
+        if len(stop_ids) < 3:
+            continue
+        sequences[(trip_route_type[trip_id], tuple(stop_ids))].append(trip_id)
+
+    return [(rt, list(stop_ids), trip_ids) for (rt, stop_ids), trip_ids in sequences.items()]
+
+
+def thin_coordinates(coords):
+    """Keep the first point, every 3rd point in between, and the last point."""
+    if len(coords) <= 3:
+        return coords
+    return [coords[0]] + coords[1:-1:3] + [coords[-1]]
+
+
+def fetch_shape(client, stop_coords, stop_ids):
+    points = []
     for stop_id in stop_ids:
         lat, lon = stop_coords.get(stop_id, (None, None))
         if lat is None or lon is None:
-            return None
-        coords_list.append(f"{lon},{lat}")
+            return None, "skipped"
+        points.append((lat, lon))
 
-    coords = ";".join(coords_list)
+    coords, method = fetch_trip_geometry(client, points)
+    if coords is None:
+        return None, method
+    return thin_coordinates(coords), method
 
-    url = f"http://localhost:5000/match/v1/train/{coords}?overview=full&geometries=geojson"
 
-    try:
-        response = requests.get(url, timeout=5)
-        if response.status_code == 200:
-            data = response.json()
-            if data.get("code") == "Ok" and "matchings" in data:
-                # Collect all geometries from matchings
-                all_coordinates = []
+def main(argv=None):
+    args = parse_args(argv)
 
-                previous_end_coords = None
-                for i, matching in enumerate(data["matchings"]):
-                    # Handle gap at the beginning
-                    if i == 0:
-                        first_matching_start = f"{matching['geometry']['coordinates'][0][0]},{matching['geometry']['coordinates'][0][1]}"
-                        if coords_list[0] != first_matching_start:
-                            route_coords = get_route(coords_list[0], first_matching_start)
-                            if route_coords is not None:
-                                all_coordinates.extend(route_coords)
+    if args.file_name is None:
+        if args.teardown:
+            docker_manager.teardown()
+            return
+        sys.exit("No GTFS file given. Usage: python main.py <gtfs.zip> --osm <map.osm.pbf>")
 
-                    # If there is a gap, fill it using get_route
-                    if previous_end_coords is not None:
-                        start_coords = f"{matching['geometry']['coordinates'][0][0]},{matching['geometry']['coordinates'][0][1]}"
-                        route_coords = get_route(previous_end_coords, start_coords)
-                        if route_coords is not None:
-                            all_coordinates.extend(route_coords)
+    input_path = Path(args.file_name)
+    if not input_path.is_file():
+        sys.exit(f"GTFS file not found: {input_path}")
+    if args.osm is None:
+        sys.exit("--osm is required: path to an OSM extract (.osm.pbf) covering the feed area, "
+                 "e.g. from https://download.geofabrik.de/")
+    if not args.osm.is_file():
+        sys.exit(f"OSM file not found: {args.osm}")
 
-                    # Add current matching coordinates
-                    all_coordinates.extend(matching["geometry"]["coordinates"])
+    route_types = parse_modes(args.modes)
+    start = time.time()
 
-                    # Update previous_end_coords to the last point of the current matching
-                    previous_end_coords = f"{matching['geometry']['coordinates'][-1][0]},{matching['geometry']['coordinates'][-1][1]}"
+    # 1. Load GTFS data
+    print(f"Loading GTFS feed {input_path}...")
+    feed = gk.read_feed(input_path, dist_units="km")
 
-                # Handle gap at the end
-                last_matching_end = previous_end_coords
-                if last_matching_end and coords_list[-1] != last_matching_end:
-                    route_coords = get_route(last_matching_end, coords_list[-1])
-                    if route_coords is not None:
-                        all_coordinates.extend(route_coords)
+    # 2. Collect unique stop sequences for the selected modes
+    tasks = build_tasks(feed, route_types)
+    if not tasks:
+        sys.exit("No trips with at least 3 stops found for the selected modes.")
+    used_route_types = {rt for rt, _, _ in tasks}
+    trip_count = sum(len(trip_ids) for _, _, trip_ids in tasks)
+    print(f"Found {trip_count} trips in {len(tasks)} unique stop sequences.")
 
-                # Filter coordinates to reduce the number of points
-                filtered = [all_coordinates[0]] + all_coordinates[1:-1:3] + [all_coordinates[-1]]
-                return trip_id, filtered
-            else:
-                print(f"Unexpected API response: {data}")
-        else:
-            # Attempt to fetch the route directly
-            if len(coords_list) >= 2:
-                start_coords = coords_list[0]
-                end_coords = coords_list[-1]
-                route_coords = get_route(start_coords, end_coords)
-                if route_coords is not None:
-                    # Filter coordinates to reduce the number of points
-                    filtered = [route_coords[0]] + route_coords[1:-1:3] + [route_coords[-1]]
-                    return trip_id, filtered
+    # 3. Start the routing engines (Docker) and wait until they are ready
+    targets = docker_manager.ensure_engines(args.osm, used_route_types, args.force_reimport)
+    clients = {
+        rt: GraphHopperClient(
+            base_url, profile,
+            gps_accuracy=args.gps_accuracy,
+            fill_gaps=rt in FILL_GAPS_ROUTE_TYPES,
+        )
+        for rt, (base_url, profile) in targets.items()
+    }
 
-    except requests.exceptions.RequestException as e:
-        print(f"Request failed for trip_id {trip_id}: {e}")
-    return None
+    # 4. Cache of stop coordinates
+    stop_coords = {
+        row["stop_id"]: (row["stop_lat"], row["stop_lon"])
+        for _, row in feed.stops.iterrows()
+    }
 
-# 8. Prepare list of tasks
-tasks = []
-for trip_id, group in train_stop_times.groupby('trip_id'):
-    sorted_group = group.sort_values('stop_sequence')
-    if len(sorted_group) < 3:
-        continue
+    # 5. Fetch one shape per unique stop sequence, in parallel
+    all_shapes = []
+    methods = Counter()
+    skipped_trips = []
+    shape_count = 0
 
-    # Select every station (can be adjusted to every second with ::2)
-    selected_stops = sorted_group.iloc[::1]['stop_id'].tolist()
-    tasks.append((trip_id, selected_stops))
+    print(f"Generating shapes with {args.workers} parallel workers...")
+    with ThreadPoolExecutor(max_workers=args.workers) as executor:
+        futures = {
+            executor.submit(fetch_shape, clients[rt], stop_coords, stop_ids): (rt, trip_ids)
+            for rt, stop_ids, trip_ids in tasks
+        }
+        for future in as_completed(futures):
+            _, trip_ids = futures[future]
+            coords, method = future.result()
+            methods[method] += 1
+            if coords is None:
+                skipped_trips.extend(trip_ids)
+                continue
 
-# 9. Parallel route fetching
-all_shapes = []
-shape_id = 0
+            shape_id = f"sh_{shape_count}"
+            shape_count += 1
+            all_shapes.append(pd.DataFrame({
+                "shape_id": shape_id,
+                "shape_pt_lat": [lat for lon, lat in coords],
+                "shape_pt_lon": [lon for lon, lat in coords],
+                "shape_pt_sequence": range(len(coords)),
+                "shape_dist_traveled": None,
+            }))
+            feed.trips.loc[feed.trips["trip_id"].isin(trip_ids), "shape_id"] = shape_id
 
-with ThreadPoolExecutor(max_workers=12) as executor:
-    futures = [executor.submit(fetch_shape, *task) for task in tasks]
-    for future in as_completed(futures):
-        result = future.result()
-        if result is None:
-            continue
-        trip_id, coords = result
+    # 6. Combine all shapes and save the updated GTFS file
+    if not all_shapes:
+        sys.exit("No shapes could be generated - check that the OSM extract covers the feed "
+                 "area and that the routing engines are healthy.")
+    feed.shapes = pd.concat(all_shapes, ignore_index=True)
 
-        shape_id_str = f"sh_{shape_id}"
-        lats = [lat for lon, lat in coords]
-        lons = [lon for lon, lat in coords]
-        sequences = list(range(len(coords)))
+    output_path = input_path.with_name(f"shaped-{input_path.name}")
+    feed.to_file(output_path)
 
-        new_shapes = pd.DataFrame({
-            'shape_id': shape_id_str,
-            'shape_pt_lat': lats,
-            'shape_pt_lon': lons,
-            'shape_pt_sequence': sequences,
-            'shape_dist_traveled': None
-        })
-        all_shapes.append(new_shapes)
-        feed.trips.loc[feed.trips['trip_id'] == trip_id, 'shape_id'] = shape_id_str
-        shape_id += 1
+    print(f"\nDone: {output_path}")
+    print(f"  shapes generated:      {shape_count} "
+          f"(map matched: {methods['match']}, routed via stops: {methods['route']}, "
+          f"routed start-end only: {methods['route_endpoints']})")
+    if skipped_trips:
+        print(f"  trips without a shape: {len(skipped_trips)} "
+              f"(e.g. {', '.join(map(str, skipped_trips[:5]))})")
+    print(f"Execution time: {time.time() - start:.2f} seconds")
 
-# 10. Combine all shapes
-feed.shapes = pd.concat(all_shapes, ignore_index=True)
+    if args.teardown:
+        docker_manager.teardown()
 
-# 11. Save updated GTFS file
-output_path = Path(f"shaped-{file_name}")
-feed.to_file(output_path)
 
-print(f"Execution time: {time.time() - start:.2f} seconds")
+if __name__ == "__main__":
+    main()
