@@ -1,6 +1,8 @@
 # Vanilla GraphHopper configuration for bus routing (GTFS route_type 3).
 # Used with the israelhikingmap/graphhopper image; the bus custom model lives
-# in ./custom_models/bus.json (copied from the upstream GraphHopper repo).
+# in ./custom_models/bus_shaper.json (copied from the upstream GraphHopper repo).
+# NOTE: the file must NOT be named bus.json — GraphHopper ships a built-in
+# custom model by that name and rejects a user file that reuses it.
 graphhopper:
   datareader.file: /data/map.osm.pbf
   graph.location: /graph-cache
@@ -9,7 +11,7 @@ graphhopper:
 
   profiles:
     - name: bus
-      custom_model_files: [bus.json]
+      custom_model_files: [bus_shaper.json]
 
   # No CH/LM preparation: keeps import fast and light, and map matching plus
   # regional-extract routing work fine in flexible mode.
@@ -30,7 +32,7 @@ server:
   application_connectors:
     - type: http
       port: 8989
-      # Inside the container; docker-compose maps this to localhost:8990.
+      # Inside the container; docker-compose maps this to localhost:45890.
       bind_host: 0.0.0.0
       max_request_header_size: 50k
   request_log:

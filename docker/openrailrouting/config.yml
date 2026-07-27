@@ -46,7 +46,7 @@ server:
   application_connectors:
     - type: http
       port: 8989
-      # Inside the container; docker-compose maps this to localhost:8989.
+      # Inside the container; docker-compose maps this to localhost:45889.
       bind_host: 0.0.0.0
       max_request_header_size: 50k
   request_log:

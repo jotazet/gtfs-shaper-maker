@@ -21,9 +21,9 @@ COMPOSE_FILE = DOCKER_DIR / "docker-compose.yml"
 
 # GTFS route_type -> (compose service, base url, routing profile, cache subdir)
 MODE_TARGETS = {
-    0: ("railrouting", "http://localhost:8989", "tram", "rail"),
-    2: ("railrouting", "http://localhost:8989", "rail", "rail"),
-    3: ("graphhopper-bus", "http://localhost:8990", "bus", "bus"),
+    0: ("railrouting", "http://localhost:45889", "tram", "rail"),
+    2: ("railrouting", "http://localhost:45889", "rail", "rail"),
+    3: ("graphhopper-bus", "http://localhost:45890", "bus", "bus"),
 }
 
 SERVICE_CACHES = {"railrouting": "rail", "graphhopper-bus": "bus"}

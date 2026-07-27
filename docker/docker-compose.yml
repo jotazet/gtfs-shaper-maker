@@ -13,7 +13,7 @@ services:
     build: ./openrailrouting
     container_name: gtfs-shaper-railrouting
     ports:
-      - "8989:8989"
+      - "45889:8989"
     volumes:
       - ${OSM_FILE:?Set OSM_FILE in docker/.env (done automatically by main.py)}:/data/map.osm.pbf:ro
       - ./cache/rail:/graph-cache
@@ -26,7 +26,7 @@ services:
     container_name: gtfs-shaper-graphhopper-bus
     command: ["-c", "/gh-config/config-bus.yml", "-i", "/data/map.osm.pbf", "-o", "/graph-cache", "--host", "0.0.0.0"]
     ports:
-      - "8990:8989"
+      - "45890:8989"
     volumes:
       - ${OSM_FILE:?Set OSM_FILE in docker/.env (done automatically by main.py)}:/data/map.osm.pbf:ro
       - ./cache/bus:/graph-cache

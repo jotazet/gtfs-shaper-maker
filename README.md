@@ -94,6 +94,7 @@ python main.py --teardown
   re-import. If an import was interrupted and a cache is broken, run once with
   `--force-reimport`.
 - Trips whose stops fall outside the OSM extract are reported and skipped.
-- Ports used on localhost: `8989` (OpenRailRouting), `8990` (GraphHopper bus).
+- Ports used on localhost: `45889` (OpenRailRouting), `45890` (GraphHopper bus).
+  These are deliberately uncommon to avoid clashing with other local services.
 - This tool is still under development — contributions, bug reports and suggestions
   are welcome!
