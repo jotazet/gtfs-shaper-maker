@@ -205,3 +205,8 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# gtfs-shaper-maker runtime files
+docker/cache/
+docker/.env
+shaped-*.zip

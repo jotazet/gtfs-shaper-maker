@@ -1,0 +1,38 @@
+# Routing engines for gtfs-shaper-maker.
+# OSM_FILE (absolute path to the .osm.pbf) comes from docker/.env, which is
+# written automatically by the shape generator on every run.
+#
+#   railrouting     - OpenRailRouting (GraphHopper fork) for tram + rail shapes
+#   graphhopper-bus - vanilla GraphHopper for bus shapes
+#
+# Graph caches persist in ./cache/, so imports only happen on the first run
+# (or when the OSM file changes).
+
+services:
+  railrouting:
+    build: ./openrailrouting
+    container_name: gtfs-shaper-railrouting
+    ports:
+      - "45889:8989"
+    volumes:
+      - ${OSM_FILE:?Set OSM_FILE in docker/.env (done automatically by main.py)}:/data/map.osm.pbf:ro
+      - ./cache/rail:/graph-cache
+    environment:
+      JAVA_OPTS: ${RAIL_JAVA_OPTS:--Xmx4g -Xms1g}
+    restart: unless-stopped
+
+  graphhopper-bus:
+    image: israelhikingmap/graphhopper:11.0
+    container_name: gtfs-shaper-graphhopper-bus
+    command: ["-c", "/gh-config/config-bus.yml", "-i", "/data/map.osm.pbf", "-o", "/graph-cache", "--host", "0.0.0.0"]
+    ports:
+      - "45890:8989"
+    volumes:
+      - ${OSM_FILE:?Set OSM_FILE in docker/.env (done automatically by main.py)}:/data/map.osm.pbf:ro
+      - ./cache/bus:/graph-cache
+      - ./graphhopper:/gh-config:ro
+    environment:
+      # Turn-cost storage plus a country-sized road graph need more heap than
+      # the old 2g default; override with BUS_JAVA_OPTS if you have less RAM.
+      JAVA_OPTS: ${BUS_JAVA_OPTS:--Xmx4g -Xms1g}
+    restart: unless-stopped
