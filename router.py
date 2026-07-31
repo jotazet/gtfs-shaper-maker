@@ -6,6 +6,8 @@ matching and POST /route with a JSON body for A-to-B routing, returning
 `paths[0].points.coordinates` as [lon, lat] pairs when points_encoded=false.
 """
 
+import math
+
 import requests
 
 
@@ -64,21 +66,40 @@ class GraphHopperClient:
         return _extract_coordinates(response.json())
 
 
+# A match that leaves a straight-line jump this long between consecutive
+# points has given up bridging the gap between two sparse stops instead of
+# following the road - reject it and fall back to routing through the stops.
+MAX_MATCH_GAP_M = 800
+
+
 def fetch_trip_geometry(client, points):
     """Fetch the geometry for a trip's stop sequence of (lat, lon) points.
 
-    Tries map matching first, then routing through all stops, then routing
-    only between the first and last stop. Returns (coords, method) where
-    coords is [[lon, lat], ...] or None and method is one of
-    'match', 'route', 'route_endpoints', 'skipped'.
-    """
-    coords = client.match(points)
-    if coords and len(coords) >= 2:
-        return coords, "match"
+    Map matching only yields a clean shape when the engine can bridge the gaps
+    between the sparse stop coordinates (OpenRailRouting's fill_gaps). Plain
+    GraphHopper (buses) cannot, so matching sparse stops leaves straight-line
+    gaps and skips stops on spurs/loops. For those engines we route THROUGH
+    every stop instead, which visits each stop in order with no gaps.
 
-    coords = client.route(points)
-    if coords and len(coords) >= 2:
-        return coords, "route"
+    Returns (coords, method) where coords is [[lon, lat], ...] or None and
+    method is one of 'match', 'route', 'route_endpoints', 'skipped'.
+    """
+    # Route through every stop first unless the engine can fill match gaps.
+    if client.fill_gaps:
+        order = ("match", "route")
+    else:
+        order = ("route", "match")
+
+    for method in order:
+        coords = client.match(points) if method == "match" else client.route(points)
+        if not (coords and len(coords) >= 2):
+            continue
+        # For engines that cannot fill gaps (buses), a gappy match is worse
+        # than no match - let the next method (routing) handle it. Engines that
+        # do fill gaps (rail/tram) return continuous matches, so trust them.
+        if method == "match" and not client.fill_gaps and _has_large_gap(coords, MAX_MATCH_GAP_M):
+            continue
+        return coords, method
 
     if len(points) >= 2:
         coords = client.route([points[0], points[-1]])
@@ -86,6 +107,23 @@ def fetch_trip_geometry(client, points):
             return coords, "route_endpoints"
 
     return None, "skipped"
+
+
+def _has_large_gap(coords, max_gap_m):
+    """True if any two consecutive [lon, lat] points are farther than max_gap_m."""
+    for (lon1, lat1), (lon2, lat2) in zip(coords, coords[1:]):
+        if _haversine_m(lat1, lon1, lat2, lon2) > max_gap_m:
+            return True
+    return False
+
+
+def _haversine_m(lat1, lon1, lat2, lon2):
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlam = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlam / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
 
 
 def _to_gpx(points):

@@ -1,4 +1,5 @@
 import argparse
+import math
 import sys
 import time
 from collections import Counter, defaultdict
@@ -78,11 +79,53 @@ def build_tasks(feed, route_types):
     return [(rt, list(stop_ids), trip_ids) for (rt, stop_ids), trip_ids in sequences.items()]
 
 
-def thin_coordinates(coords):
-    """Keep the first point, every 3rd point in between, and the last point."""
-    if len(coords) <= 3:
+# Max distance (metres) the simplified polyline may deviate from the original
+# geometry. Small enough to stay on the road and keep every stop on the line,
+# large enough to drop redundant points on straight segments.
+SIMPLIFY_TOLERANCE_M = 5.0
+
+
+def simplify_coordinates(coords, tolerance_m=SIMPLIFY_TOLERANCE_M):
+    """Ramer-Douglas-Peucker simplification of a [[lon, lat], ...] polyline.
+
+    Unlike naive every-Nth thinning, this keeps the line within tolerance_m of
+    every original point, so it preserves corners, detours and stop positions
+    (a stop lying on the route stays on the simplified line) while still
+    dropping redundant points along straights.
+    """
+    if len(coords) <= 2:
         return coords
-    return [coords[0]] + coords[1:-1:3] + [coords[-1]]
+
+    lat0 = coords[len(coords) // 2][1]
+    kx = math.cos(math.radians(lat0)) * 111320.0  # metres per degree longitude
+    ky = 110540.0                                  # metres per degree latitude
+    pts = [(lon * kx, lat * ky) for lon, lat in coords]
+
+    keep = [False] * len(coords)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(coords) - 1)]
+    while stack:
+        start, end = stack.pop()
+        ax, ay = pts[start]
+        bx, by = pts[end]
+        dx, dy = bx - ax, by - ay
+        seg2 = dx * dx + dy * dy
+        dmax, idx = 0.0, -1
+        for i in range(start + 1, end):
+            px, py = pts[i]
+            if seg2 == 0:
+                d = math.hypot(px - ax, py - ay)
+            else:
+                t = ((px - ax) * dx + (py - ay) * dy) / seg2
+                t = 0.0 if t < 0 else 1.0 if t > 1 else t
+                d = math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+            if d > dmax:
+                dmax, idx = d, i
+        if dmax > tolerance_m and idx != -1:
+            keep[idx] = True
+            stack.append((start, idx))
+            stack.append((idx, end))
+    return [coords[i] for i in range(len(coords)) if keep[i]]
 
 
 def fetch_shape(client, stop_coords, stop_ids):
@@ -96,7 +139,7 @@ def fetch_shape(client, stop_coords, stop_ids):
     coords, method = fetch_trip_geometry(client, points)
     if coords is None:
         return None, method
-    return thin_coordinates(coords), method
+    return simplify_coordinates(coords), method
 
 
 def main(argv=None):

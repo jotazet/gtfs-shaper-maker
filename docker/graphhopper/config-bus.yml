@@ -12,13 +12,22 @@ graphhopper:
   profiles:
     - name: bus
       custom_model_files: [bus_shaper.json]
+      # Respect car/bus turn restrictions and heavily penalise turning around.
+      # u_turn_costs is a time penalty in seconds added for every U-turn, so a
+      # large value makes the router reverse only when there is no alternative.
+      turn_costs:
+        vehicle_types: [motorcar, bus]
+        u_turn_costs: 600
 
   # No CH/LM preparation: keeps import fast and light, and map matching plus
   # regional-extract routing work fine in flexible mode.
   profiles_ch: []
   profiles_lm: []
 
-  graph.encoded_values: bus_access, road_class, road_environment, car_average_speed, max_speed, ferry_speed, max_weight, max_width, max_height
+  # max_weight/max_width/max_height are deliberately omitted: buses must ignore
+  # tonnage and gabarit signs when routing (they severed real bus routes, e.g.
+  # a 2.5 t bridge and residential streets tagged maxheight=3.0).
+  graph.encoded_values: bus_access, road_class, road_environment, car_average_speed, max_speed, ferry_speed
 
   # Roads irrelevant for buses - smaller and faster graph.
   import.osm.ignored_highways: footway,cycleway,path,pedestrian,steps,construction

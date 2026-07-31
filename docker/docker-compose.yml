@@ -32,5 +32,7 @@ services:
       - ./cache/bus:/graph-cache
       - ./graphhopper:/gh-config:ro
     environment:
-      JAVA_OPTS: ${BUS_JAVA_OPTS:--Xmx2g -Xms1g}
+      # Turn-cost storage plus a country-sized road graph need more heap than
+      # the old 2g default; override with BUS_JAVA_OPTS if you have less RAM.
+      JAVA_OPTS: ${BUS_JAVA_OPTS:--Xmx4g -Xms1g}
     restart: unless-stopped
